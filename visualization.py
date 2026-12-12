@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Animated replays of the Raft tests, and of the nodes running on their own.
+"""Animated replays of the Raft examples and tests, and of the nodes running on their own.
 
-    python visualization.py                 # every test in test_raft.py, plus a free run of main.py's nodes
+    python visualization.py                 # examples.py, every test in test_raft.py, and a free run
     python visualization.py -k divergent    # only tests whose name contains "divergent"
     python visualization.py --no-run        # tests only
     python visualization.py --nodes 5 --ms 8000 --seed 3
@@ -35,6 +35,7 @@ import importlib
 import inspect
 import io
 import json
+import re
 import statistics
 import sys
 import textwrap
@@ -64,6 +65,9 @@ REACT_MS = 300          # gap between a message landing and the receiver's react
 MAX_IDLE_MS = 1400      # nothing on the wire: fast-forward, so no quiet stretch lasts longer
 TAIL_MS = 2000          # hold the final state at the end
 RUN_ERROR_HOLD_MS = 250
+FAST_FORWARD = 6        # how much faster to play stretches where only heartbeats are going on:
+QUIET_AFTER_HOPS = 1.5  # from this many typical message hops after something happens
+QUIET_BEFORE_HOPS = 1.2 # until this many before the next thing (so messages leading up to it fly at full speed)
 PACE = 1.0
 MAX_RUN_ERRORS = 100
 
@@ -199,7 +203,7 @@ class World:
 
     def __init__(self, name: str, kind: str) -> None:
         self.name = name
-        self.kind = kind  # "test" or "run"
+        self.kind = kind  # "example", "test" or "run"
         self.title = _pretty(name)
         self.doc = ""
         self.items: list[dict] = []
@@ -210,7 +214,7 @@ class World:
         self.latency: tuple[int, int] | None = None
         self.unit = False
         self.vclock = 0  # the clock when no simulated scheduler is attached (unit tests)
-        self.status = "passed" if kind == "test" else "ok"
+        self.status = "ok" if kind == "run" else "passed"
         self.failure: dict | None = None
         self.output = ""
         self.source: dict | None = None
@@ -223,6 +227,7 @@ class World:
         self._msgs: dict[int, dict] = {}
         self._stmts: list[tuple[int, int, str | None]] = []  # (first line, last line, assert text)
         self._cur: tuple[int, int, str | None] | None = None
+        self._net: tuple[list, list] = ([], [])
 
     # -- basics --
 
@@ -311,6 +316,43 @@ class World:
                      fired=k == "timer_fired")
         elif k in ("client", "note"):
             self.add("note", sim=ev.t_ms, node=name(ev.node), text=f"{k}: {ev.text}")
+
+    def on_rules(self, cluster: Cluster) -> None:
+        """Record which nodes are crashed or cut off, after a fault rule is added or removed.
+
+        A rule named ``crash(n1)`` marks n1 as crashed; a ``partition(...)`` rule from dslabs
+        splits the network into its groups.
+        """
+        if cluster not in self.clusters:
+            return
+        idx = self.clusters.index(cluster)
+        prefix = "" if idx == 0 else f"c{idx + 1}:"
+        down: list[str] = []
+        cut: list[list[str]] = []
+        for rule in cluster.network.rules:
+            name = getattr(rule, "__name__", "")
+            crashed = re.fullmatch(r"crash\((.+)\)", name)
+            if crashed:
+                down.append(prefix + crashed.group(1))
+            elif name.startswith("partition("):
+                group_of: dict = {}
+                for cell in rule.__closure__ or ():
+                    try:
+                        if isinstance(cell.cell_contents, dict):
+                            group_of = cell.cell_contents
+                    except ValueError:
+                        pass
+                groups: dict[int, list[str]] = {}
+                for node, g in group_of.items():
+                    groups.setdefault(g, []).append(prefix + node)
+                cut.extend(sorted(g) for g in groups.values())
+        old_down, old_cut = self._net
+        texts = [f"{n} crashed" for n in down if n not in old_down]
+        if cut != old_cut:
+            texts.append(" and ".join("{" + ", ".join(g) + "}" for g in cut) + " cut off from the rest"
+                         if cut else "network healed")
+        self._net = (down, cut)
+        self.add("net", down=down, cut=cut, text="; ".join(texts) or "network rules changed")
 
     # -- unit tests: one node, a fake transport, no network --
 
@@ -451,9 +493,22 @@ class World:
         if k == "error":
             return RUN_ERROR_HOLD_MS if self.kind == "run" else FAIL_HOLD_MS
         if k == "deliver" or (k == "tend" and it.get("fired")):
-            if nxt is not None and nxt["sim"] == it["sim"] and nxt["k"] in ("send", "state", "error"):
+            # pause between a message landing and what it causes, unless that is routine heartbeat traffic
+            if nxt is not None and nxt["sim"] == it["sim"] and nxt["k"] in ("send", "state", "error") \
+                    and self._eventful(nxt):
                 return REACT_MS
         return 0
+
+    def _eventful(self, it: dict) -> bool:
+        """Whether an item is part of the story, as opposed to routine heartbeat traffic."""
+        k = it["k"]
+        if k in ("line", "check", "error", "note", "net"):
+            return True
+        if k == "state":
+            return bool(it["texts"]) and it["texts"] != ["updated next/match index"]
+        if k == "send":
+            return self._msgs[it["id"]]["cls"] in ("rv", "yes", "no", "nack", "other")
+        return False
 
     def export(self) -> dict:
         items = self.items
@@ -471,6 +526,19 @@ class World:
         hop = statistics.median(latencies) if latencies else 1
         scale = HOP_MS * PACE / max(hop, 1e-6)  # animation ms per simulated ms
         max_idle = MAX_IDLE_MS * PACE
+        story = sorted(it["sim"] for it in items if self._eventful(it))
+        after, before = QUIET_AFTER_HOPS * hop, QUIET_BEFORE_HOPS * hop
+
+        def quiet(s0: float, s1: float) -> bool:
+            """Nothing but routine traffic from a little before s0 to a little after s1."""
+            j = bisect_left(story, s0 - after)
+            return not (j < len(story) and story[j] <= s1 + before)
+
+        def skip(a0: float, a1: float, s0: float, s1: float) -> None:
+            if skips and abs(skips[-1][1] - round(a0, 1)) < 0.2:
+                skips[-1][1], skips[-1][3] = round(a1, 1), s1
+            else:
+                skips.append([round(a0, 1), round(a1, 1), s0, s1])
 
         # Animation time: simulated time scaled to HOP_MS per typical hop, plus pauses so
         # the test code can be followed, with quiet stretches fast-forwarded.
@@ -485,14 +553,20 @@ class World:
                 while on_wire and on_wire[0] <= prev:
                     heapq.heappop(on_wire)
                 # Real time while something is on the wire, then fast-forward the quiet rest.
+                # Stretches of nothing but heartbeats play FAST_FORWARD times faster.
                 busy = max(prev, min(s, max(on_wire))) if on_wire else prev
+                rate = scale / FAST_FORWARD if quiet(prev, s) else scale
                 keys.append([a, prev])
-                a += (busy - prev) * scale
-                keys.append([a, busy])
-                gap = (s - busy) * scale
-                if gap > max_idle:
-                    skips.append([round(a, 1), round(a + max_idle, 1), busy, s])
-                    gap = max_idle
+                if busy > prev:
+                    if rate < scale:
+                        skip(a, a + (busy - prev) * rate, prev, busy)
+                    a += (busy - prev) * rate
+                    keys.append([a, busy])
+                gap = (s - busy) * rate
+                if gap > max_idle or (rate < scale and gap > 0):
+                    capped = min(gap, max_idle)
+                    skip(a, a + capped, busy, s)
+                    gap = capped
                 a += gap
                 keys.append([a, s])
                 prev = s
@@ -500,6 +574,8 @@ class World:
             if it["k"] == "send":
                 heapq.heappush(on_wire, last_seen[it["id"]])
             hold = self._hold(it, items[i + 1] if i + 1 < len(items) else None)
+            if hold and not self._eventful(it) and quiet(s, s):
+                hold /= FAST_FORWARD
             if hold:
                 a += hold
                 keys.append([a, s])
@@ -522,7 +598,7 @@ class World:
         states: dict[str, list] = {n: [] for n in self.nodes}
         timers: dict[str, list] = {}
         open_timers: dict[str, list] = {}
-        lines, checks, errors, log = [], [], [], []
+        lines, checks, errors, log, net = [], [], [], [], []
         for it in items:
             k, at, sim = it["k"], r(it["a"]), it["sim"]
             if k == "send":
@@ -567,6 +643,9 @@ class World:
                 log.append([at, sim, "err", it.get("node") or "test", it["text"], ""])
             elif k == "note":
                 log.append([at, sim, "note", it.get("node") or "", it["text"], ""])
+            elif k == "net":
+                net.append([at, it["cut"], it["down"]])
+                log.append([at, sim, "net", "network", it["text"], ""])
         for recs in timers.values():
             for rec in recs:
                 if rec[1] is None:
@@ -596,7 +675,7 @@ class World:
             "nodes": self.nodes, "puppets": sorted(self.puppets),
             "end": r(end), "hop": hop, "keys": _dedupe([[r(x), y] for x, y in keys]), "skips": skips,
             "msgs": list(msgs.values()), "states": states, "timers": timers,
-            "lines": lines, "checks": checks, "errors": errors, "log": log,
+            "lines": lines, "checks": checks, "errors": errors, "log": log, "net": net,
             "source": self.source,
             "run_errors": [[key, n, *self.run_error_frames[key]] for key, n in self.run_errors.most_common()],
             "stats": {"messages": len(msgs), "sim_ms": prev, "nodes": n_real},
@@ -620,6 +699,7 @@ _current: World | None = None
 def hooks():
     """While active, every Cluster and every RaftNode built joins the current World."""
     cluster_init, node_post_init = Cluster.__init__, RaftNode.__post_init__
+    add_rule, remove_rule = Cluster.add_rule, Cluster.remove_rule
 
     @functools.wraps(cluster_init)
     def init(self, *args, **kwargs):
@@ -633,11 +713,25 @@ def hooks():
         if _current is not None and not isinstance(getattr(self, "transport", None), Endpoint):
             _current.attach_unit(self)
 
+    @functools.wraps(add_rule)
+    def tapped_add_rule(self, rule):
+        add_rule(self, rule)
+        if _current is not None:
+            _current.on_rules(self)
+
+    @functools.wraps(remove_rule)
+    def tapped_remove_rule(self, rule):
+        remove_rule(self, rule)
+        if _current is not None:
+            _current.on_rules(self)
+
     Cluster.__init__, RaftNode.__post_init__ = init, post_init
+    Cluster.add_rule, Cluster.remove_rule = tapped_add_rule, tapped_remove_rule
     try:
         yield
     finally:
         Cluster.__init__, RaftNode.__post_init__ = cluster_init, node_post_init
+        Cluster.add_rule, Cluster.remove_rule = add_rule, remove_rule
 
 
 def _line_tracer(world: World, code) -> Callable:
@@ -652,10 +746,11 @@ def _line_tracer(world: World, code) -> Callable:
     return global_
 
 
-def record_test(fn: Callable) -> World:
+def record_test(fn: Callable, kind: str = "test") -> World:
     global _current
-    world = World(fn.__name__, "test")
-    world.doc = inspect.getdoc(fn) or ""
+    world = World(fn.__name__, kind)
+    world.title = _pretty(fn.__name__.removeprefix("example_"))
+    world.doc = (inspect.getdoc(fn) or "").split("\n\n")[0].replace("\n", " ")  # the rest is in the code panel
     world.watch(fn)
     out = io.StringIO()
     _current = world
@@ -706,23 +801,36 @@ def record_run(n: int, ms: int, seed: int) -> World:
     return world
 
 
-def discover(module_name: str, pattern: str | None) -> list[Callable]:
-    module = importlib.import_module(module_name)
-    tests = [
-        fn for name, fn in vars(module).items()
-        if name.startswith("test") and inspect.isfunction(fn) and fn.__module__ == module.__name__
-        and not any(p.default is p.empty for p in inspect.signature(fn).parameters.values())
-    ]
-    tests.sort(key=lambda fn: fn.__code__.co_firstlineno)
+def discover(module_names: list[str], pattern: str | None) -> list[tuple[Callable, str]]:
+    """``example_*`` and ``test_*`` functions that take no arguments, examples first, in file order."""
+    found: list[tuple[Callable, str]] = []
+    for module_name in module_names:
+        try:
+            module = importlib.import_module(module_name)
+        except ModuleNotFoundError as exc:
+            if exc.name != module_name:
+                raise
+            print(f"  (no module {module_name}, skipped)")
+            continue
+        fns = [
+            fn for name, fn in vars(module).items()
+            if name.startswith(("example", "test")) and inspect.isfunction(fn) and fn.__module__ == module.__name__
+            and not any(p.default is p.empty for p in inspect.signature(fn).parameters.values())
+        ]
+        fns.sort(key=lambda fn: fn.__code__.co_firstlineno)
+        found += [(fn, "example" if fn.__name__.startswith("example") else "test") for fn in fns]
     if pattern:
-        tests = [fn for fn in tests if pattern.lower() in fn.__name__.lower()]
-    return tests
+        found = [(fn, kind) for fn, kind in found if pattern.lower() in fn.__name__.lower()]
+    found.sort(key=lambda pair: pair[1] != "example")
+    return found
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Animate the Raft tests and a free run of the nodes.")
-    parser.add_argument("-k", dest="pattern", help="only tests whose name contains this")
-    parser.add_argument("--module", default="test_raft", help="module to take tests from (default: %(default)s)")
+    parser.add_argument("-k", dest="pattern", help="only examples and tests whose name contains this")
+    parser.add_argument("--module", action="append", dest="modules",
+                        help="module to take example_* and test_* functions from; repeatable "
+                             "(default: examples and test_raft)")
     parser.add_argument("--no-run", action="store_true", help="skip the free run of the nodes")
     parser.add_argument("--nodes", type=int, default=4, help="free run: cluster size (default: %(default)s)")
     parser.add_argument("--ms", type=int, default=10_000, help="free run: simulated ms (default: %(default)s)")
@@ -734,11 +842,12 @@ def main() -> None:
     args = parser.parse_args()
     global PACE
     PACE = args.pace
+    modules = args.modules or ["examples", "test_raft"]
 
     worlds: list[World] = []
     with hooks():
-        for fn in discover(args.module, args.pattern):
-            world = record_test(fn)
+        for fn, kind in discover(modules, args.pattern):
+            world = record_test(fn, kind)
             worlds.append(world)
             mark = "✓" if world.status == "passed" else "✗"
             extra = f"  — {world.failure['text']}" if world.failure else ""
@@ -751,10 +860,10 @@ def main() -> None:
             first = f"  (first: {next(iter(world.run_error_frames.values()))[0]})" if n_err else ""
             print(f"  • free run, {args.nodes} nodes, {args.ms} ms: {summary}{first}")
     if not worlds:
-        sys.exit(f"no tests in {args.module} match {args.pattern!r}")
+        sys.exit(f"nothing in {', '.join(modules)} matches {args.pattern!r}")
 
     payload = {
-        "module": args.module,
+        "module": " + ".join(f"{m}.py" for m in modules),
         "generated": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "worlds": [w.export() for w in worlds],
     }
@@ -859,6 +968,9 @@ kbd { font: 10.5px var(--mono); background: var(--panel-2); border: 1px solid va
 
 .edge { stroke: #1d2535; stroke-width: 1.5; }
 .edge.pup { stroke-dasharray: 3 6; }
+.edge.cut { stroke: var(--drop); stroke-opacity: .5; stroke-dasharray: 2 7; stroke-width: 2; }
+.scissor { font: 15px var(--sans); fill: var(--drop); text-anchor: middle; paint-order: stroke; stroke: var(--bg); stroke-width: 5px; }
+.cuttag { font: 700 9px var(--sans); letter-spacing: .1em; fill: var(--drop); text-anchor: middle; paint-order: stroke; stroke: var(--bg); stroke-width: 3px; }
 .route { fill: none; stroke-width: 1.2; stroke-opacity: .2; stroke-dasharray: 3 5; }
 .trail { fill: none; stroke-width: 3.5; stroke-linecap: round; stroke-opacity: .4; }
 .dot-open { fill: var(--bg); stroke-width: 2; stroke-dasharray: 2.5 2; }
@@ -926,7 +1038,7 @@ details summary { cursor: pointer; font-size: 12px; }
 .c-hb { --c: var(--hb); } .c-ok { --c: var(--ok); } .c-nack { --c: var(--nack); } .c-other { --c: var(--other); }
 .c-drop { --c: var(--drop); } .c-err, .c-fail { --c: var(--fail); } .c-pass { --c: var(--pass); } .c-timer { --c: var(--timer); }
 .c-state { --c: var(--state); } .c-note { --c: var(--note); } .c-leader { --c: var(--leader); } .c-candidate { --c: var(--candidate); }
-.c-follower { --c: var(--follower); }
+.c-follower { --c: var(--follower); } .c-net { --c: var(--drop); }
 .stable { width: 100%; border-collapse: collapse; font: 11.5px/1.5 var(--mono); }
 .stable th { text-align: left; color: var(--dim); font-weight: 500; padding: 10px 12px 6px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg-2); }
 .stable td { padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
@@ -990,6 +1102,7 @@ details summary { cursor: pointer; font-size: 12px; }
       <span class="lg role" style="--c:var(--candidate)"><i></i>candidate</span>
       <span class="lg role" style="--c:var(--leader)"><i></i>leader</span>
       <span class="lg role tm" style="--c:var(--timer)"><i></i>election timer</span>
+      <span class="lg role tm msg-x" style="--c:var(--leader)"><i></i>heartbeat timer</span>
       <span class="lg-sep"></span>
       <span class="lg" style="--c:var(--rv)"><i></i>RequestVote</span>
       <span class="lg" style="--c:var(--yes)"><i></i>vote ✓</span>
@@ -1003,6 +1116,9 @@ details summary { cursor: pointer; font-size: 12px; }
   </header>
 
   <aside class="side">
+    <h3 id="exh" hidden>Examples</h3>
+    <ul class="worlds" id="examples"></ul>
+    <div class="sep" id="exsep" hidden></div>
     <h3>Tests <em id="sum"></em></h3>
     <ul class="worlds" id="tests"></ul>
     <div class="sep" id="runsep" hidden></div>
@@ -1116,7 +1232,19 @@ function prep(w) {
   for (const e of w.log) moments.add(e[0]);
   for (const l of w.lines) moments.add(l[0]);
   w.moments = [...moments].sort((a, b) => a - b);
-  w.notable = w.checks.filter((c) => !c[2]).map((c) => [c[0], "✗ assert " + c[3]]).concat(w.errors.map((e) => [e[0], (e[1] ? e[1] + ": " : "") + e[3]])).sort((a, b) => a[0] - b[0]);
+  w.notable = w.checks.filter((c) => !c[2]).map((c) => [c[0], "✗ assert " + c[3]])
+    .concat(w.errors.map((e) => [e[0], (e[1] ? e[1] + ": " : "") + e[3]]))
+    .concat(w.log.filter((e) => e[2] === "net").map((e) => [e[0], (e[4].includes("crashed") ? "💥 " : "✂ ") + e[4]]))
+    .sort((a, b) => a[0] - b[0]);
+  // election timers (long) and heartbeat timers (short) get separate rings
+  w.tLong = {}; w.tShort = {};
+  for (const [id, list] of Object.entries(w.timers)) {
+    w.tLong[id] = list.filter((t) => t[3] - t[2] > 400);
+    w.tShort[id] = list.filter((t) => t[3] - t[2] <= 400);
+  }
+  w.crashAt = {};
+  for (const [a, , down] of w.net) for (const n of down) if (!(n in w.crashAt)) w.crashAt[n] = a;
+  w._ni = -2;
   return w;
 }
 
@@ -1152,14 +1280,23 @@ function bez(g, t) {
 const ring = (p, r, col, op, sw) => `<circle cx="${f1(p.x)}" cy="${f1(p.y)}" r="${f1(r)}" fill="none" stroke="${col}" stroke-width="${sw}" opacity="${op.toFixed(2)}"/>`;
 
 // ---- drawing ----------------------------------------------------------------------------------
-function drawStatic(w) {
+// The network's state at one moment: [a, cut-off groups, crashed nodes], or null when all is well.
+const netAt = (w, A) => { const i = lastLE(w.net, A, k0); return i < 0 ? null : w.net[i]; };
+function sideOf(net) {
+  const g = {};
+  if (net) net[1].forEach((grp, i) => grp.forEach((n) => (g[n] = i)));
+  return (n) => (n in g ? g[n] : -1);
+}
+function drawStatic(w, net) {
   let s = "";
-  const ids = w.nodes;
+  const ids = w.nodes, down = new Set(net ? net[2] : []), side = sideOf(net);
   for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
     const a = ids[i], b = ids[j], pa = w.pup.has(a), pb = w.pup.has(b);
     if (pa && pb) continue;
     const P = w.pos[a], Q = w.pos[b];
-    s += `<line x1="${f1(P.x)}" y1="${f1(P.y)}" x2="${f1(Q.x)}" y2="${f1(Q.y)}" class="edge${pa || pb ? " pup" : ""}"/>`;
+    const cut = down.has(a) || down.has(b) || side(a) !== side(b);
+    s += `<line x1="${f1(P.x)}" y1="${f1(P.y)}" x2="${f1(Q.x)}" y2="${f1(Q.y)}" class="edge${pa || pb ? " pup" : ""}${cut ? " cut" : ""}"/>`;
+    if (cut) s += `<text x="${f1((P.x + Q.x) / 2)}" y="${f1((P.y + Q.y) / 2 + 5)}" class="scissor">✂</text>`;
   }
   $("static").innerHTML = s;
 }
@@ -1167,7 +1304,7 @@ function drawStatic(w) {
 function fly(g, f, col, m, dup, open, out) {
   const e = ease(Math.max(0, Math.min(1, f))), p = bez(g, e);
   const near = (out.seen[g.d] = out.seen[g.d] || []);
-  const slot = near.filter((x) => Math.abs(x - e) < 0.08).length;
+  const slot = near.filter((x) => Math.abs(x - e) < 0.15).length;
   near.push(e);
   out.shapes += `<path d="${g.d}" class="route" stroke="${col}"/>`;
   const pts = [];
@@ -1187,7 +1324,7 @@ function fly(g, f, col, m, dup, open, out) {
 function cross(g, m, rule, op, out) {
   const p = bez(g, 0.5);
   out.shapes += `<g opacity="${op.toFixed(2)}" stroke="${C.drop}" stroke-width="3" stroke-linecap="round"><path d="M${f1(p.x - 7)},${f1(p.y - 7)} l14,14 M${f1(p.x + 7)},${f1(p.y - 7)} l-14,14"/></g>`;
-  if (V.labels) out.labels += `<text x="${f1(p.x + g.nx * 16)}" y="${f1(p.y + g.ny * 16 + 4)}" class="xlab" text-anchor="middle" opacity="${op.toFixed(2)}">${esc(m.lab)} ✗ ${esc(rule)}</text>`;
+  if (V.labels) out.labels += `<text x="${f1(p.x + g.nx * 16)}" y="${f1(p.y + g.ny * 16 + 4)}" class="xlab" text-anchor="middle" opacity="${op.toFixed(2)}">${esc(m.lab)} ✗ lost</text>`;
 }
 
 // Messages move with simulated time, so they hold still while the test code runs (the network is
@@ -1215,17 +1352,17 @@ function drawMessages(w, A, sim, out) {
   }
 }
 
-function timerArc(w, id, A, sim, r) {
-  const list = w.timers[id];
+// The time left on a node's latest timer of one kind, drawn as a ring that runs down.
+function timerArc(list, A, sim, rr, col, width, warn) {
   if (!list || !list.length) return "";
   const i = lastLE(list, A, k0);
   if (i < 0) return "";
   const [, a1, s0, due] = list[i];
   if (A >= a1) return "";
   const frac = Math.max(0, Math.min(1, 1 - (sim - s0) / Math.max(1e-6, due - s0)));
-  const rr = r + 7, circ = 2 * Math.PI * rr, col = frac < 0.2 ? C.candidate : C.timer;
-  return `<circle r="${f1(rr)}" fill="none" stroke="${C.timer}" stroke-opacity=".12" stroke-width="2.5"/>` +
-         `<circle r="${f1(rr)}" fill="none" stroke="${col}" stroke-opacity=".75" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="${f1(circ * frac)} ${f1(circ)}" transform="rotate(-90)"/>`;
+  const circ = 2 * Math.PI * rr, c = warn && frac < 0.2 ? C.candidate : col;
+  return `<circle r="${f1(rr)}" fill="none" stroke="${col}" stroke-opacity=".12" stroke-width="${width}"/>` +
+         `<circle r="${f1(rr)}" fill="none" stroke="${c}" stroke-opacity=".75" stroke-width="${width}" stroke-linecap="round" stroke-dasharray="${f1(circ * frac)} ${f1(circ)}" transform="rotate(-90)"/>`;
 }
 
 function crown(r, col) {
@@ -1269,6 +1406,7 @@ function logStrip(st, prev, age, y) {
 
 function drawNodes(w, A, sim, out) {
   const need = Math.floor(w.nodes.length / 2) + 1;
+  const net = netAt(w, A), down = new Set(net ? net[2] : []), side = sideOf(net);
   for (const id of w.nodes) {
     const P = w.pos[id];
     if (w.pup.has(id)) {
@@ -1288,14 +1426,27 @@ function drawNodes(w, A, sim, out) {
     const r = R * (rq < 1 ? 1 + 0.2 * Math.sin(Math.PI * rq) : 1);
     const ea = w.errAt[id] || [], ei = lastLE(ea, A, id_), eq = ei >= 0 ? (A - ea[ei]) / 900 : 9;
     const shake = eq < 1 ? Math.sin(eq * 46) * 6 * (1 - eq) : 0;
+    if (down.has(id)) {   // crashed: greyed out, crossed through, nothing running
+      const q = (A - w.crashAt[id]) / 1000;
+      let s = `<g transform="translate(${f1(P.x)},${f1(P.y)})">`;
+      if (q < 1) s += `<circle r="${f1(R + 6 + 30 * ease(q))}" fill="none" stroke="${C.err}" stroke-width="3" opacity="${(1 - q).toFixed(2)}"/>`;
+      s += `<g opacity=".5"><circle r="${R}" fill="none" stroke="${C.dim}" stroke-width="2" stroke-dasharray="4 4"/>`;
+      s += `<path d="M-18,-18 L18,18 M18,-18 L-18,18" stroke="${C.err}" stroke-width="3" stroke-linecap="round" opacity=".7"/>`;
+      s += `<text y="3" class="nid dimt">${esc(id)}</text>` + logStrip(st, null, 1e9, R + 34) + `</g>`;
+      s += `<text y="${f1(R + 22)}" class="cuttag">CRASHED</text></g>`;
+      out.shapes += s;
+      continue;
+    }
     let s = `<g transform="translate(${f1(P.x + shake)},${f1(P.y)})" opacity="${born ? 1 : 0.25}">`;
+    if (side(id) !== -1) s += `<text y="${f1(-R - (role === "leader" ? 34 : 18))}" class="cuttag">✂ CUT OFF</text>`;
     if (role === "leader") {
       const q = (A % 2000) / 2000;
       s += `<circle r="${r + 16}" fill="${col}" opacity=".10" filter="url(#soft)"/>`;
       s += `<circle r="${f1(r + 10 + 18 * q)}" fill="none" stroke="${col}" stroke-width="1.5" opacity="${(0.5 * (1 - q)).toFixed(2)}"/>`;
     }
     if (role === "candidate") s += `<circle r="${r + 13}" fill="none" stroke="${col}" stroke-width="1.5" stroke-dasharray="5 7" opacity=".7" transform="rotate(${f1((A / 12) % 360)})"/>`;
-    s += timerArc(w, id, A, sim, r);
+    s += timerArc(w.tLong[id], A, sim, r + 7, C.timer, 2.5, true);
+    s += timerArc(w.tShort[id], A, sim, r - 5, col, 1.5, false);
     s += `<circle r="${f1(r)}" class="nbody" fill="${col}" fill-opacity=".14" stroke="${col}"/>`;
     if (rq < 1) s += `<circle r="${f1(r + 4 + 22 * rq)}" fill="none" stroke="${col}" stroke-width="3" opacity="${(1 - rq).toFixed(2)}"/>`;
     if (eq < 1) s += `<circle r="${f1(r + 6 + 18 * eq)}" fill="none" stroke="${C.err}" stroke-width="3" opacity="${(1 - eq).toFixed(2)}"/><circle r="${f1(r)}" fill="${C.err}" opacity="${(0.25 * (1 - eq)).toFixed(2)}"/>`;
@@ -1504,7 +1655,7 @@ function updateHud(w, A, sim) {
   else {
     const ni = lastLE(w.notable, A, k0);
     if (ni >= 0 && A - w.notable[ni][0] < 1600) text = w.notable[ni][1];
-    else if (w.kind === "test" && !w.failure && w.status === "passed" && A >= w.end - 1300 && w.checks.length) { text = `✓ all ${w.checks.length} asserts passed`; cls = "pass"; }
+    else if (w.kind !== "run" && !w.failure && w.status === "passed" && A >= w.end - 1300 && w.checks.length) { text = `✓ all ${w.checks.length} asserts passed`; cls = "pass"; }
   }
   if (toast.textContent !== text) toast.textContent = text;
   toast.className = "toast" + (text ? " on" : "") + (cls ? " " + cls : "");
@@ -1514,6 +1665,8 @@ function render() {
   const w = V.w;
   if (!w) return;
   const A = V.A, sim = simAt(w, A), out = { shapes: "", labels: "", seen: {} };
+  const ni = lastLE(w.net, A, k0);
+  if (ni !== w._ni) { w._ni = ni; drawStatic(w, ni >= 0 ? w.net[ni] : null); }
   drawMessages(w, A, sim, out);
   const msgShapes = out.shapes;
   out.shapes = "";
@@ -1530,17 +1683,19 @@ function buildSidebar() {
   const tests = DATA.worlds.filter((w) => w.kind === "test");
   const passed = tests.filter((w) => w.status === "passed").length;
   $("sum").textContent = tests.length ? `${passed}/${tests.length} passed` : "";
-  $("sub").textContent = `${DATA.module}.py · ${DATA.generated}`;
+  $("sub").textContent = `${DATA.module} · ${DATA.generated}`;
   const item = (w, i) => {
     const icon = w.status === "failed" ? "✗" : w.status === "errors" ? "!" : "✓";
     let sub;
     if (w.kind === "run") sub = `${w.stats.nodes} nodes · ${w.stats.messages} msgs · ${w.errors.length} errors`;
     else if (w.unit) sub = `unit · ${w.checks.length} asserts`;
-    else sub = `${w.stats.nodes} nodes · ${w.stats.messages} msgs · ${fmtSim(w, w.stats.sim_ms)}`;
+    else sub = `${w.stats.nodes} nodes · ${w.stats.messages} msgs · ${w.stats.sim_ms >= 1000 ? (w.stats.sim_ms / 1000).toFixed(1) + " s" : fmtSim(w, w.stats.sim_ms)}`;
     return `<li class="w ${w.status}" data-i="${i}"><span class="st">${icon}</span><div><div class="nm">${esc(w.title)}</div><div class="sub">${esc(sub)}</div></div></li>`;
   };
-  let th = "", rh = "";
-  DATA.worlds.forEach((w, i) => { if (w.kind === "test") th += item(w, i); else rh += item(w, i); });
+  let eh = "", th = "", rh = "";
+  DATA.worlds.forEach((w, i) => { if (w.kind === "example") eh += item(w, i); else if (w.kind === "test") th += item(w, i); else rh += item(w, i); });
+  $("examples").innerHTML = eh;
+  $("exh").hidden = $("exsep").hidden = !eh;
   $("tests").innerHTML = th || `<li style="color:var(--dim);padding:8px 10px">no tests</li>`;
   $("runs").innerHTML = rh;
   $("runsep").hidden = $("runh").hidden = !rh;
@@ -1554,10 +1709,10 @@ function selectWorld(i, play) {
   V.A = 0;
   V.advanceAt = 0;
   for (const li of document.querySelectorAll(".w")) li.classList.toggle("on", +li.dataset.i === i);
-  $("wkind").textContent = w.kind === "run" ? "free run" : w.unit ? "unit test" : "cluster test";
+  $("wkind").textContent = w.kind === "run" ? "free run" : w.kind === "example" ? "example" : w.unit ? "unit test" : "cluster test";
   $("wtitle").textContent = w.title;
   $("wdoc").textContent = w.doc;
-  drawStatic(w);
+  w._ni = -2;
   buildCode(w);
   buildEvents(w);
   buildMarks(w);

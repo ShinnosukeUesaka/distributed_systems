@@ -74,8 +74,8 @@ class Node(Protocol):
         """Called by the network when a message is delivered to this node."""
         ...
 
-    def client_put(self, key: str, value: Any) -> None:
-        """A client asks this node to write ``key = value``."""
+    def client_put(self, key: str, value: Any) -> int | None:
+        """Submit a write. Nodes with a log may return the entry index."""
         ...
 
     def client_get(self, key: str) -> Any:

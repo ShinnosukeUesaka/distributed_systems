@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Replica Lab · Distributed query simulator</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%235846cf' d='M1 9 16 1l15 8-15 8ZM1 16l4-2 11 6 11-6 4 2-15 8ZM1 23l4-2 11 6 11-6 4 2-15 8Z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/lab.css">
+<script src="/lab.js" defer></script>
+</head>
+<body>
+<header><nav>
+  <div class="brand"><svg viewBox="0 0 32 32" width="32" fill="#5847d9"><path d="M1 9 16 1l15 8-15 8Z"/><path opacity=".72" d="m1 16 4-2 11 6 11-6 4 2-15 8Z"/><path opacity=".42" d="m1 23 4-2 11 6 11-6 4 2-15 8Z"/></svg>Replica Lab</div>
+  <span class="subtitle">Distributed query simulator</span>
+  <button id="help"><span>?</span> How it works</button>
+</nav></header>
+<main>
+<section class="toolbar">
+  <div><h1>Revenue from Germany</h1>
+    <code><b>SELECT SUM</b>(amount) <b>FROM</b> purchases <b>WHERE</b> country = <em>'Germany'</em></code>
+  </div>
+  <div class="controls">
+    <select aria-label="Playback speed" id="speed"><option value=".125">⅛× speed</option><option value=".25" selected>¼× speed</option><option value=".5">½× speed</option><option value="1">1× speed</option><option value="2">2× speed</option></select>
+    <button id="reset" title="Reset experiment" aria-label="Reset experiment">↺</button>
+    <button id="step" title="Next frame or election event" aria-label="Next frame or election event"><svg viewBox="0 0 20 20" width="17" fill="currentColor"><path d="M4 3v14l10-7ZM15 3h2v14h-2Z"/></svg></button>
+    <button id="play" class="primary" disabled>Loading…</button>
+  </div>
+</section>
+<div id="error" role="alert" hidden></div>
+<div class="layout">
+  <section class="canvas" aria-label="Cluster">
+    <div class="map" id="map">
+      <svg id="wires" aria-hidden="true"></svg>
+      <div class="row"><h2>Raft nodes</h2><button id="cut">Disconnect Raft</button></div>
+      <div class="lane" id="nodes"></div>
+      <div class="bridge">
+        <div id="coordinator">
+          <div><h2>Query coordinator</h2><small id="coord-status"></small></div>
+          <button id="coord-action" data-act="crash">Crash</button>
+        </div>
+        <span id="connection"></span>
+      </div>
+      <div class="lane" id="workers"></div>
+      <div class="footnote"><i></i>Each worker holds the same 1,000,000 purchases</div>
+    </div>
+    <div class="timeline">
+      <div class="row"><strong id="phase" role="status">Preparing simulation</strong><span>Simulated time <b id="time">0.00 s</b></span></div>
+      <input id="seek" aria-label="Simulated time" type="range" min="0" max="1" value="0">
+      <label class="slow-vote"><input type="checkbox" id="slow-vote" checked> Slow down elections</label>
+    </div>
+  </section>
+  <aside>
+    <section class="summary">
+      <h2>Committed revenue</h2>
+      <div id="total">€0.00</div>
+      <div id="check">Comparing with a local scan</div>
+      <div class="row"><h2>Tasks</h2><strong id="count">0 of 12 committed</strong></div>
+      <div id="tasks"></div>
+      <div class="legend"><span>Queued</span><span>Assigned</span><span>Committed</span></div>
+    </section>
+    <section class="activity">
+      <div class="row"><h2>Event log</h2><span id="scans"></span></div>
+      <ol id="events"></ol>
+    </section>
+  </aside>
+</div>
+</main>
+<dialog id="dialog">
+  <form method="dialog"><button aria-label="Close">×</button></form>
+  <article></article>
+</dialog>
+<template id="guide">
+<h2>Try a failure</h2>
+<p>Run the query. Once three tasks turn green, crash the query coordinator. Wait one simulated second and restart it. The Raft leader stays in office. Compare this with crashing the purple Raft leader while the coordinator keeps collecting replies.</p>
+<h3>Three copies, one answer</h3>
+<p>Each worker has all one million purchases. The coordinator splits them into 12 row ranges. Each worker returns the sum for Germany in its range. Select a task to see its rows, owner and attempt.</p>
+<h3>What counts?</h3>
+<p>Choose Data below any Raft node to pause and inspect its query, task assignments, results and log. Switch nodes to compare their copies at the same instant.</p>
+<p>The coordinator waits for the Raft leader to commit assignments and results on a majority before sending work or counting revenue. Disconnect Raft to stop new agreements, then reconnect to resume. Messages already in flight can still arrive.</p>
+<h3>Try a late reply</h3>
+<p>Slow a worker before its next scan. It will take 2.5 seconds instead of 0.7. After 1.5 seconds the coordinator can give the same task to another worker. Each task contributes once.</p>
+<p>Drag the timeline to rewind. Changing a fault there replaces later actions. Only the coordinator can restart during a run. Runs stop after 20 simulated seconds.</p>
+</template>
+</body>
+</html>

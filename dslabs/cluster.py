@@ -49,12 +49,13 @@ class Cluster:
 
     # --- clients ---------------------------------------------------------------
 
-    def put(self, node_id: str, key: str, value: Any) -> None:
+    def put(self, node_id: str, key: str, value: Any) -> int | None:
         """A client writes ``key = value`` at ``node_id``."""
         node = self.nodes[node_id]
         self.trace.client(node_id, f"put {key}={value}")
-        node.client_put(key, value)
+        index = node.client_put(key, value)
         self.trace.snapshot(node)
+        return index
 
     def get(self, node_id: str, key: str) -> Any:
         """A client reads ``key`` at ``node_id``."""

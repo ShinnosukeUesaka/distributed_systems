@@ -7,7 +7,7 @@ from dslabs.protocols import Message
 @dataclass
 class LogEntry:
     term: int
-    key: str
+    key: str | None  # None marks a no-op used to confirm a metadata read.
     value: Any
 
 
